@@ -1,0 +1,138 @@
+// p3_ssh_map.c - loader for the counting SSH filter (no libbpf).
+// Creates a BPF map, patches its fd into the program's map references
+// (the job libbpf normally does), attaches the filter, polls the counters.
+#define _GNU_SOURCE
+#include <linux/bpf.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stdint.h>
+
+#ifndef SO_ATTACH_BPF
+#define SO_ATTACH_BPF 50
+#endif
+
+#define IDX_IP    0
+#define IDX_SSH   1
+#define LD_IMM64  (BPF_LD | BPF_IMM | BPF_DW)   // opcode of a 64-bit load (= 0x18)
+
+// clang-compiled bytecode of p3_ssh_map.bpf.c (map refs are LD_IMM64 placeholders)
+static unsigned char prog[] = {
+  0xbf, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00,
+  0x0c, 0x00, 0x00, 0x00, 0x55, 0x00, 0x21, 0x00, 0x00, 0x08, 0x00, 0x00,
+  0xb7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x63, 0x1a, 0xf8, 0xff,
+  0x00, 0x00, 0x00, 0x00, 0xbf, 0xa2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x07, 0x02, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, 0x18, 0x01, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x85, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00, 0x02, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+  0xdb, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00,
+  0x17, 0x00, 0x00, 0x00, 0x55, 0x00, 0x15, 0x00, 0x06, 0x00, 0x00, 0x00,
+  0x30, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0xbf, 0x08, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x67, 0x08, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+  0x57, 0x08, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0xbf, 0x87, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x07, 0x07, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+  0x48, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0x07, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x07, 0x08, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00,
+  0x48, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x01, 0x00,
+  0x16, 0x00, 0x00, 0x00, 0x55, 0x07, 0x09, 0x00, 0x16, 0x00, 0x00, 0x00,
+  0xb7, 0x06, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x63, 0x6a, 0xfc, 0xff,
+  0x00, 0x00, 0x00, 0x00, 0xbf, 0xa2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x07, 0x02, 0x00, 0x00, 0xfc, 0xff, 0xff, 0xff, 0x18, 0x01, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x85, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00, 0x01, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0xdb, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00
+};
+
+static long sys_bpf(enum bpf_cmd cmd, union bpf_attr *attr)
+{
+        return syscall(__NR_bpf, cmd, attr, sizeof(*attr));
+}
+
+// Read counter at index `idx` from the map.
+static uint64_t map_get(int map_fd, uint32_t idx)
+{
+        union bpf_attr attr;
+        uint64_t val = 0;
+
+        memset(&attr, 0, sizeof(attr));
+        attr.map_fd = map_fd;
+        attr.key    = (unsigned long)&idx;
+        attr.value  = (unsigned long)&val;
+        sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr);
+        return val;
+}
+
+int main(int argc, char **argv)
+{
+        const char *ifname = (argc > 1) ? argv[1] : "enp0s1";
+        int secs = (argc > 2) ? atoi(argv[2]) : 15;
+        union bpf_attr attr;
+        struct sockaddr_ll sll;
+        char verlog[8192] = {0};
+        int map_fd, prog_fd, sock, i;
+
+        // 1) create the array map (2 x u64 counters)
+        memset(&attr, 0, sizeof(attr));
+        attr.map_type    = BPF_MAP_TYPE_ARRAY;
+        attr.key_size    = sizeof(uint32_t);
+        attr.value_size  = sizeof(uint64_t);
+        attr.max_entries = 2;
+        map_fd = sys_bpf(BPF_MAP_CREATE, &attr);
+        if (map_fd < 0) { perror("BPF_MAP_CREATE"); return 1; }
+
+        // 2) patch each map reference: set src_reg = BPF_PSEUDO_MAP_FD and imm = map_fd
+        //    (this is what libbpf does from the ELF relocations).
+        for (i = 0; i + (int)sizeof(struct bpf_insn) * 2 <= (int)sizeof(prog); ) {
+                if (prog[i] == LD_IMM64) {
+                        prog[i + 1] = (prog[i + 1] & 0x0f) | (BPF_PSEUDO_MAP_FD << 4);
+                        *(int32_t *)(prog + i + 4) = map_fd;
+                        i += sizeof(struct bpf_insn) * 2;     // LD_IMM64 spans 2 slots
+                } else {
+                        i += sizeof(struct bpf_insn);
+                }
+        }
+
+        // 3) load the program
+        memset(&attr, 0, sizeof(attr));
+        attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+        attr.insn_cnt  = sizeof(prog) / sizeof(struct bpf_insn);
+        attr.insns     = (unsigned long)prog;
+        attr.license   = (unsigned long)"GPL";
+        attr.log_buf   = (unsigned long)verlog;
+        attr.log_size  = sizeof(verlog);
+        attr.log_level = 1;
+        prog_fd = sys_bpf(BPF_PROG_LOAD, &attr);
+        if (prog_fd < 0) { perror("BPF_PROG_LOAD"); if (verlog[0]) fputs(verlog, stderr); return 1; }
+
+        // 4) AF_PACKET socket on the interface, attach the filter
+        sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+        memset(&sll, 0, sizeof(sll));
+        sll.sll_family   = AF_PACKET;
+        sll.sll_protocol = htons(ETH_P_ALL);
+        sll.sll_ifindex  = if_nametoindex(ifname);
+        if (sll.sll_ifindex == 0) { fprintf(stderr, "no iface %s\n", ifname); return 1; }
+        bind(sock, (struct sockaddr *)&sll, sizeof(sll));
+        if (setsockopt(sock, SOL_SOCKET, SO_ATTACH_BPF, &prog_fd, sizeof(prog_fd)) < 0) {
+                perror("SO_ATTACH_BPF"); return 1;
+        }
+
+        // 5) poll the map and print live counts
+        printf("counting on %s for %ds. generate traffic...\n", ifname, secs);
+        for (i = 0; i < secs; i++) {
+                printf("  t=%2ds   IP=%llu   SSH(:22)=%llu\n", i,
+                       (unsigned long long)map_get(map_fd, IDX_IP),
+                       (unsigned long long)map_get(map_fd, IDX_SSH));
+                sleep(1);
+        }
+        return 0;
+}
